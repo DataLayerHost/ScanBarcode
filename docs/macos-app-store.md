@@ -31,7 +31,7 @@ Repository configuration:
 
 The checked-in project is `packaging/macos-xcode/ScanBarcode.xcodeproj`. It requires Xcode 27.2 or later for its JSON project format. The `ScanBarcode` target is macOS-only. Its build phase compiles the existing Rust/egui executable with Cargo's `store` feature, selects the architecture requested by Xcode, and places the real Rust executable at `ScanBarcode.app/Contents/MacOS/ScanBarcode` **before Xcode signs the app**. No SwiftUI launcher is included. Debug builds compile for the active Mac; Release archives compile ARM64 and Intel and combine them into a universal app. Cargo handles incremental compilation, while Xcode runs the build phase each time so Rust source edits are not missed.
 
-The bundle ID is `host.datalayer.scanbarcode`; the team is `XNG2XKLCQG`. `packaging/macos/Info.plist` supplies the app name, camera usage text, icon name, copyright `(CORE) DataLayer`, version `0.1.3`, category, and macOS 12 minimum. Xcode's **Current Project Version** supplies build number `2` for the replacement upload. `packaging/macos/AppStore.entitlements` enables App Sandbox, camera, and read/write access to files users choose in the Open or Save dialogs. The store build disables the GitHub self-updater. The icon comes from `assets/scanbarcode-icon.png` through the shared bundle assembler.
+The bundle ID is `host.datalayer.scanbarcode`; the team is `XNG2XKLCQG`. `packaging/macos/Info.plist` supplies the app name, camera usage text, icon name, copyright `(CORE) DataLayer`, version `0.1.3`, category, and macOS 12 minimum. Xcode's **Current Project Version** supplies build number `4` for the next upload. `packaging/macos/AppStore.entitlements` enables App Sandbox, camera, and read/write access to files users choose in the Open or Save dialogs. The store build disables the GitHub self-updater. The icon comes from `assets/scanbarcode-icon.png` through the shared bundle assembler.
 
 ### Prepare Xcode
 
@@ -43,7 +43,7 @@ The bundle ID is `host.datalayer.scanbarcode`; the team is `XNG2XKLCQG`. `packag
 ### Build, run, archive, and upload
 
 1. Choose **Product → Build**. Xcode invokes Cargo, then signs `ScanBarcode.app`. Choose **Product → Run** to launch the native Rust app; test live camera scanning and **Load image…**. The run build may be development-signed.
-2. Increase **Current Project Version** in the target's Build Settings for each new App Store upload. Keep **Marketing Version**, `Cargo.toml`, and the release version in `packaging/macos/Info.plist` aligned. The rejected upload was version `0.1.3` build `1`; the replacement is version `0.1.3` build `2`.
+2. Increase **Current Project Version** in the target's Build Settings for each new App Store upload. Keep **Marketing Version**, `Cargo.toml`, and the release version in `packaging/macos/Info.plist` aligned. Builds `1` and `2` were rejected, and build `3` has been uploaded. The next upload for this Escape change is version `0.1.3` build `4`.
 3. Select **Any Mac** as the destination and choose **Product → Archive**. The Xcode build enables full DWARF information for the Rust release executable, generates a universal `ScanBarcode.app.dSYM` from the final executable before signing, and checks both architecture UUIDs. Open **Window → Organizer → Archives** and select the ScanBarcode archive. Confirm its `dSYMs` directory contains `ScanBarcode.app.dSYM` before uploading.
 4. Click **Distribute App → App Store Connect → Upload**. Leave automatic signing enabled so Xcode uses the Mac App Distribution identity and a matching Mac App Store profile, then review Xcode's validation and upload screens. This is the first-release upload path; GitHub Actions are not required.
 5. Wait for App Store Connect to process the build, then select the uploaded build for version **0.1.3** and complete the listing, compliance, and App Review fields. If an earlier build was already uploaded without symbols, increase **Current Project Version**, create a fresh archive, and upload that build; its executable UUIDs will differ from the older archive.
@@ -69,15 +69,15 @@ The two `dwarfdump` commands must print identical UUIDs for both `x86_64` and `a
 
 Version `0.1.3` build `1` was rejected because `winit 0.30.13` linked `_CGSSetWindowBackgroundBlurRadius`, a private CoreGraphics API. The app does not request window blur. The checked-in `vendor/winit-0.30.13` keeps the compatible stable `winit` release while removing its unused private blur call. Do not replace it with the unpatched crate or enable a private blur implementation in an App Store build.
 
-The Xcode build phase checks the final executable before signing; the Mac App Store GitHub Actions job and macOS CI check their store binaries too. Verify a new archive before uploading:
+The Xcode build phase checks the final executable before signing; the Mac App Store GitHub Actions job and macOS CI check their store binaries too. Apple's report for build `2` still named the private symbol, although the local build `2` archive from November 11 has no such symbol in either architecture. Verify a fresh archive and the exported app that Organizer will upload:
 
 ```sh
 APP="/path/to/ScanBarcode.xcarchive/Products/Applications/ScanBarcode.app"
-bash packaging/macos/check-store-apis.sh "$APP/Contents/MacOS/ScanBarcode"
-! nm -u "$APP/Contents/MacOS/ScanBarcode" | grep -E '_CGS(SetWindowBackgroundBlurRadius|MainConnectionID)'
+bash packaging/macos/verify-store-app.sh "$APP" 4
+# Repeat with the exported ScanBarcode.app before upload, if Organizer exposes it.
 ```
 
-Upload build `2` through Organizer, select that new build for App Store Connect version `0.1.3`, then resubmit the version for review. The old build `1` remains rejected; uploading a corrected archive does not change it.
+Compare the SHA-256 and UUID output with the exported app. Upload build `4` through Organizer and select build `4` for App Store Connect version `0.1.3` when submitting this update for review.
 
 ## Optional GitHub Actions Mac App Store publication
 

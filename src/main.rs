@@ -30,6 +30,7 @@ use std::{
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const STORE_BUILD_NUMBER: Option<&str> = option_env!("SCANBARCODE_STORE_BUILD_NUMBER");
 const CORE_LICENSE_TEXT: &str = include_str!("../LICENSE");
 const BUG_REPORT_URL: &str =
     "https://github.com/DataLayerHost/ScanBarcode/issues/new?template=bug_report.yml";
@@ -1448,8 +1449,12 @@ impl eframe::App for ScanBarcode {
             self.execute();
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.menu_open = false;
-            self.confirm_close = false;
+            if ctx.input(|i| i.viewport().fullscreen == Some(true)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            } else {
+                self.menu_open = false;
+                self.confirm_close = false;
+            }
         }
         #[cfg(target_os = "macos")]
         for event in muda::MenuEvent::receiver().try_iter() {
@@ -2101,9 +2106,11 @@ fn render(app: &mut ScanBarcode, ui: &mut egui::Ui) {
                         });
                         ui.add_space(6.);
                         if cfg!(feature = "store") {
-                            ui.label(format!(
-                                "Version {APP_VERSION} · Updates through your app store"
-                            ));
+                            let version = match STORE_BUILD_NUMBER {
+                                Some(build) => format!("Version {APP_VERSION} ({build})"),
+                                None => format!("Version {APP_VERSION}"),
+                            };
+                            ui.label(format!("{version} · Updates through your app store"));
                             return;
                         }
                         ui.checkbox(&mut app.auto_updates, "Automatically check for updates");

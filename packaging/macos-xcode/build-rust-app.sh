@@ -12,6 +12,7 @@ while [ ! -f "$REPO_ROOT/Cargo.toml" ]; do
 done
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
+export SCANBARCODE_STORE_BUILD_NUMBER="${CURRENT_PROJECT_VERSION:?Xcode did not provide CURRENT_PROJECT_VERSION}"
 export RUNNER_TEMP="${DERIVED_FILE_DIR:?Xcode did not provide DERIVED_FILE_DIR}"
 mkdir -p "$RUNNER_TEMP"
 cd "$REPO_ROOT"
