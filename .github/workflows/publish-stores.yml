@@ -31,7 +31,7 @@ jobs:
           TAG="$(cat release-meta/release-tag.txt)"
           VERSION="$TAG"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Store releases require a tag such as 0.1.3" >&2
+            echo "Store releases require a tag such as 0.1.4" >&2
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"

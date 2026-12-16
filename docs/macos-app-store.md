@@ -1,6 +1,6 @@
 # macOS app distribution
 
-`ScanBarcode.app` is the installed application for every macOS channel. It keeps the existing Rust/egui application and uses `host.datalayer.scanbarcode` as its bundle ID. `packaging/macos/build-app.sh` assembles the app with its icon, version, and camera usage message from `packaging/macos/Info.plist`. Use a plain version tag such as `0.1.3`, matching the version in `Cargo.toml`.
+`ScanBarcode.app` is the installed application for every macOS channel. It keeps the existing Rust/egui application and uses `host.datalayer.scanbarcode` as its bundle ID. `packaging/macos/build-app.sh` assembles the app with its icon, version, and camera usage message from `packaging/macos/Info.plist`. Use a plain version tag such as `0.1.4`, matching the version in `Cargo.toml`.
 
 | Channel | Download or upload | Signing |
 | --- | --- | --- |
@@ -31,7 +31,7 @@ Repository configuration:
 
 The checked-in project is `packaging/macos-xcode/ScanBarcode.xcodeproj`. It requires Xcode 27.2 or later for its JSON project format. The `ScanBarcode` target is macOS-only. Its build phase compiles the existing Rust/egui executable with Cargo's `store` feature, selects the architecture requested by Xcode, and places the real Rust executable at `ScanBarcode.app/Contents/MacOS/ScanBarcode` **before Xcode signs the app**. No SwiftUI launcher is included. Debug builds compile for the active Mac; Release archives compile ARM64 and Intel and combine them into a universal app. Cargo handles incremental compilation, while Xcode runs the build phase each time so Rust source edits are not missed.
 
-The bundle ID is `host.datalayer.scanbarcode`; the team is `XNG2XKLCQG`. `packaging/macos/Info.plist` supplies the app name, camera usage text, icon name, copyright `(CORE) DataLayer`, version `0.1.3`, category, and macOS 12 minimum. Xcode's **Current Project Version** supplies build number `4` for the next upload. `packaging/macos/AppStore.entitlements` enables App Sandbox, camera, and read/write access to files users choose in the Open or Save dialogs. The store build disables the GitHub self-updater. The icon comes from `assets/scanbarcode-icon.png` through the shared bundle assembler.
+The bundle ID is `host.datalayer.scanbarcode`; the team is `XNG2XKLCQG`. `packaging/macos/Info.plist` supplies the app name, camera usage text, icon name, copyright `(CORE) DataLayer`, version `0.1.4`, category, and macOS 12 minimum. Xcode's **Current Project Version** supplies build number `4` for the next upload. `packaging/macos/AppStore.entitlements` enables App Sandbox, camera, and read/write access to files users choose in the Open or Save dialogs. The store build disables the GitHub self-updater. The icon comes from `assets/scanbarcode-icon.png` through the shared bundle assembler.
 
 ### Prepare Xcode
 
@@ -43,10 +43,10 @@ The bundle ID is `host.datalayer.scanbarcode`; the team is `XNG2XKLCQG`. `packag
 ### Build, run, archive, and upload
 
 1. Choose **Product → Build**. Xcode invokes Cargo, then signs `ScanBarcode.app`. Choose **Product → Run** to launch the native Rust app; test live camera scanning and **Load image…**. The run build may be development-signed.
-2. Increase **Current Project Version** in the target's Build Settings for each new App Store upload. Keep **Marketing Version**, `Cargo.toml`, and the release version in `packaging/macos/Info.plist` aligned. Builds `1` and `2` were rejected, and build `3` has been uploaded. The next upload for this Escape change is version `0.1.3` build `4`.
+2. Increase **Current Project Version** in the target's Build Settings for each new App Store upload. Keep **Marketing Version**, `Cargo.toml`, and the release version in `packaging/macos/Info.plist` aligned. Builds `1` and `2` of version `0.1.3` were rejected, and build `3` was uploaded. The checked-in target is version `0.1.4` build `4`; increase the build number if it has already been used.
 3. Select **Any Mac** as the destination and choose **Product → Archive**. The Xcode build enables full DWARF information for the Rust release executable, generates a universal `ScanBarcode.app.dSYM` from the final executable before signing, and checks both architecture UUIDs. Open **Window → Organizer → Archives** and select the ScanBarcode archive. Confirm its `dSYMs` directory contains `ScanBarcode.app.dSYM` before uploading.
 4. Click **Distribute App → App Store Connect → Upload**. Leave automatic signing enabled so Xcode uses the Mac App Distribution identity and a matching Mac App Store profile, then review Xcode's validation and upload screens. This is the first-release upload path; GitHub Actions are not required.
-5. Wait for App Store Connect to process the build, then select the uploaded build for version **0.1.3** and complete the listing, compliance, and App Review fields. If an earlier build was already uploaded without symbols, increase **Current Project Version**, create a fresh archive, and upload that build; its executable UUIDs will differ from the older archive.
+5. Wait for App Store Connect to process the build, then select the uploaded build for version **0.1.4** and complete the listing, compliance, and App Review fields. If an earlier build was already uploaded without symbols, increase **Current Project Version**, create a fresh archive, and upload that build; its executable UUIDs will differ from the older archive.
 
 ### Validate the archive
 
@@ -77,7 +77,7 @@ bash packaging/macos/verify-store-app.sh "$APP" 4
 # Repeat with the exported ScanBarcode.app before upload, if Organizer exposes it.
 ```
 
-Compare the SHA-256 and UUID output with the exported app. Upload build `4` through Organizer and select build `4` for App Store Connect version `0.1.3` when submitting this update for review.
+Compare the SHA-256 and UUID output with the exported app. Upload build `4` through Organizer and select build `4` for App Store Connect version `0.1.4` when submitting this update for review, or increase the build number if it has already been used.
 
 ## Optional GitHub Actions Mac App Store publication
 
@@ -104,4 +104,4 @@ Apple's [command-line packaging guidance](https://developer.apple.com/documentat
 
 ## Local checks
 
-Run `plutil -lint packaging/macos/Info.plist packaging/macos/AppStore.entitlements`, `cargo fmt --all -- --check`, and `cargo test --all-targets`. To inspect the Xcode target from the command line without relying on a fixed project directory depth, use `PROJECT="$(find packaging -name '*.xcodeproj' -type d -print -quit)"; xcodebuild -list -project "$PROJECT"`. The bundle assembler can be tested with `RUNNER_TEMP="$(mktemp -d)" bash packaging/macos/build-app.sh <macOS-binary> 0.1.3 <output>/ScanBarcode.app` on macOS. Local signed builds and App Store exports can verify certificates and profiles when Xcode has access to the team account; notarization and the optional automated App Store upload use GitHub Actions credentials.
+Run `plutil -lint packaging/macos/Info.plist packaging/macos/AppStore.entitlements`, `cargo fmt --all -- --check`, and `cargo test --all-targets`. To inspect the Xcode target from the command line without relying on a fixed project directory depth, use `PROJECT="$(find packaging -name '*.xcodeproj' -type d -print -quit)"; xcodebuild -list -project "$PROJECT"`. The bundle assembler can be tested with `RUNNER_TEMP="$(mktemp -d)" bash packaging/macos/build-app.sh <macOS-binary> 0.1.4 <output>/ScanBarcode.app` on macOS. Local signed builds and App Store exports can verify certificates and profiles when Xcode has access to the team account; notarization and the optional automated App Store upload use GitHub Actions credentials.

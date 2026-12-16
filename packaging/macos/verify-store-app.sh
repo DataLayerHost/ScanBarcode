@@ -17,7 +17,7 @@ plutil -lint "$plist"
 version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
 build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist")"
 bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")"
-test "$version" = '0.1.3'
+test "$version" = '0.1.4'
 test "$build" = "$expected_build"
 test "$bundle_id" = 'host.datalayer.scanbarcode'
 

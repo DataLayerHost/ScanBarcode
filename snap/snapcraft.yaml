@@ -1,7 +1,7 @@
 name: dl-scanbarcode
 title: ScanBarcode
 base: core24
-version: '0.1.3'
+version: '0.1.4'
 summary: Scan barcodes and QR codes with your camera
 description: |
   Scan barcodes and QR codes from a live camera or image files.
