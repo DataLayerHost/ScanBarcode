@@ -7,9 +7,11 @@ use eframe::egui::{
     self, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
 use image::{codecs::gif::GifDecoder, AnimationDecoder};
+#[cfg(target_os = "macos")]
+use nokhwa::utils::{CameraFormat, FrameFormat, Resolution};
 use nokhwa::{
     pixel_format::RgbFormat,
-    utils::{CameraIndex, RequestedFormat, RequestedFormatType, Resolution},
+    utils::{CameraIndex, RequestedFormat, RequestedFormatType},
     Camera,
 };
 use rodio::{source::SineWave, DeviceSinkBuilder, Source};
@@ -26,7 +28,7 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -64,6 +66,8 @@ struct ScanBarcode {
     camera_index: usize,
     camera_count: usize,
     camera_names: Vec<String>,
+    camera_devices: Vec<CameraDevice>,
+    camera_updates: Receiver<Vec<CameraDevice>>,
     scanned_text: String,
     scanned_items: Vec<String>,
     selected_scan: Option<usize>,
@@ -76,7 +80,8 @@ struct ScanBarcode {
     show_preview: bool,
     mute_sound: bool,
     toast: Option<String>,
-    camera_command: Option<Sender<CameraCommand>>,
+    toast_at: Option<Instant>,
+    camera_command: Option<Sender<()>>,
     camera_frames: Option<Receiver<CameraFrame>>,
     camera_texture: Option<egui::TextureHandle>,
     camera_error: Option<String>,
@@ -101,9 +106,11 @@ struct ScanBarcode {
     barcode_tx: BarcodeTxDecoder,
 }
 
-enum CameraCommand {
-    SetCamera(usize),
-    SetRunning(bool),
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CameraDevice {
+    name: String,
+    index: CameraIndex,
+    has_torch: bool,
 }
 struct CameraFrame {
     width: usize,
@@ -456,8 +463,14 @@ impl ScanBarcode {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         #[cfg(target_os = "macos")]
         install_native_menu();
-        let camera_names = detect_camera_names();
-        let camera_count = camera_names.len();
+        let camera_devices = detect_cameras();
+        let camera_names = camera_devices
+            .iter()
+            .map(|device| device.name.clone())
+            .collect::<Vec<_>>();
+        let camera_count = camera_devices.len();
+        let (camera_update_tx, camera_updates) = mpsc::channel();
+        thread::spawn(move || camera_discovery_loop(camera_update_tx));
         let storage = cc.storage;
         let camera_on = storage
             .and_then(|s| s.get_string("camera_on"))
@@ -490,6 +503,8 @@ impl ScanBarcode {
             camera_index: saved_index.min(camera_count.saturating_sub(1)),
             camera_count,
             camera_names,
+            camera_devices,
+            camera_updates,
             scanned_text: String::new(),
             scanned_items: Vec::new(),
             selected_scan: None,
@@ -502,6 +517,7 @@ impl ScanBarcode {
             show_preview,
             mute_sound,
             toast: None,
+            toast_at: None,
             camera_command: None,
             camera_frames: None,
             camera_texture: None,
@@ -536,6 +552,7 @@ impl ScanBarcode {
     }
     fn say(&mut self, message: impl Into<String>) {
         self.toast = Some(message.into());
+        self.toast_at = Some(Instant::now());
     }
     fn record_scan(
         &mut self,
@@ -935,36 +952,107 @@ impl ScanBarcode {
             .map(String::as_str)
             .unwrap_or("Camera")
     }
+    fn torch_available(&self) -> bool {
+        self.camera_on
+            && self
+                .camera_devices
+                .get(self.camera_index)
+                .is_some_and(|device| device.has_torch)
+    }
+    fn set_torch(&mut self, on: bool) {
+        if on && !self.torch_available() {
+            return;
+        }
+        let changed = self
+            .camera_devices
+            .get(self.camera_index)
+            .is_some_and(|device| set_camera_torch(&device.index, on));
+        self.torch_on = on && changed;
+        if on && !changed {
+            self.say("Camera light unavailable");
+        }
+    }
     fn start_camera(&mut self) {
+        if self.camera_devices.is_empty() {
+            return;
+        }
         #[cfg(target_os = "macos")]
         {
             nokhwa::nokhwa_initialize(|_| {});
         }
         let (command_tx, command_rx) = mpsc::channel();
         let (frame_tx, frame_rx) = mpsc::sync_channel(1);
-        let index = self.camera_index;
+        let index = self
+            .camera_devices
+            .get(self.camera_index)
+            .map(|device| device.index.clone())
+            .unwrap_or(CameraIndex::Index(0));
         thread::spawn(move || camera_loop(index, command_rx, frame_tx));
         self.camera_command = Some(command_tx);
         self.camera_frames = Some(frame_rx);
         self.camera_error = None;
     }
     fn set_camera_running(&mut self, running: bool) {
-        if let Some(command) = &self.camera_command {
-            let _ = command.send(CameraCommand::SetRunning(running));
-        }
-        if running && self.camera_command.is_none() {
-            self.start_camera();
-        }
         if !running {
+            if self.torch_on {
+                self.set_torch(false);
+            }
+            self.camera_command = None;
+            self.camera_frames = None;
             self.camera_texture = None;
+        } else if self.camera_command.is_none() {
+            self.start_camera();
         }
     }
     fn select_camera(&mut self, index: usize) {
+        if index >= self.camera_count || index == self.camera_index {
+            return;
+        }
+        if self.torch_on {
+            self.set_torch(false);
+        }
         self.camera_index = index;
-        if let Some(command) = &self.camera_command {
-            let _ = command.send(CameraCommand::SetCamera(index));
+        self.camera_command = None;
+        self.camera_frames = None;
+        self.camera_texture = None;
+        self.last_camera_value = None;
+        if self.camera_on {
+            self.start_camera();
         }
         self.say(format!("{} selected", self.selected_camera_name()));
+    }
+    fn poll_camera_devices(&mut self) {
+        let mut latest = None;
+        while let Ok(devices) = self.camera_updates.try_recv() {
+            latest = Some(devices);
+        }
+        let Some(devices) = latest else { return };
+        if devices == self.camera_devices {
+            return;
+        }
+        let selected = self
+            .camera_devices
+            .get(self.camera_index)
+            .map(|device| device.index.clone());
+        let next = selected
+            .as_ref()
+            .and_then(|index| devices.iter().position(|device| &device.index == index));
+        let selection_changed = next.is_none();
+        if selection_changed && self.torch_on {
+            self.set_torch(false);
+        }
+        self.camera_index = next.unwrap_or(0);
+        self.camera_names = devices.iter().map(|device| device.name.clone()).collect();
+        self.camera_count = devices.len();
+        self.camera_devices = devices;
+        if selection_changed {
+            self.camera_command = None;
+            self.camera_frames = None;
+            self.camera_texture = None;
+            if self.camera_on && self.camera_count > 0 {
+                self.start_camera();
+            }
+        }
     }
     fn poll_camera(&mut self, ctx: &egui::Context) {
         if let Some(frames) = &self.camera_frames {
@@ -1390,6 +1478,14 @@ impl ScanBarcode {
     }
 }
 
+impl Drop for ScanBarcode {
+    fn drop(&mut self) {
+        if self.torch_on {
+            self.set_torch(false);
+        }
+    }
+}
+
 impl eframe::App for ScanBarcode {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("camera_on", self.camera_on.to_string());
@@ -1417,7 +1513,7 @@ impl eframe::App for ScanBarcode {
             self.set_camera_running(self.camera_on);
         }
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::L)) {
-            self.torch_on = !self.torch_on;
+            self.set_torch(!self.torch_on);
         }
         if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::C)) {
             self.copy();
@@ -1472,7 +1568,6 @@ impl eframe::App for ScanBarcode {
                     self.set_camera_running(self.camera_on);
                 }
                 "scanbarcode.preview" => self.show_preview = !self.show_preview,
-                "scanbarcode.light" => self.torch_on = !self.torch_on,
                 "scanbarcode.mute" => self.mute_sound = !self.mute_sound,
                 "scanbarcode.switch_camera" if self.camera_count > 1 => {
                     self.select_camera((self.camera_index + 1) % self.camera_count)
@@ -1488,7 +1583,15 @@ impl eframe::App for ScanBarcode {
         if move_down {
             self.move_selected_scan(1);
         }
+        self.poll_camera_devices();
         self.poll_camera(&ctx);
+        if self
+            .toast_at
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(3))
+        {
+            self.toast = None;
+            self.toast_at = None;
+        }
         self.poll_updates();
         render(self, ui);
         ctx.request_repaint_after(std::time::Duration::from_millis(32));
@@ -1522,18 +1625,24 @@ fn render(app: &mut ScanBarcode, ui: &mut egui::Ui) {
         Pos2::new(camera.right(), full.top()),
         Vec2::new(panel_w, full.height()),
     );
+    let q = Rect::from_center_size(
+        camera.center(),
+        Vec2::splat(camera.height().min(camera.width() * 0.62).min(430.)),
+    );
     ui.painter()
         .rect_filled(camera, 0., Color32::from_rgb(3, 4, 6));
     if app.camera_on && app.show_preview {
         if let Some(texture) = &app.camera_texture {
-            let size = texture.size();
+            let size = texture.resolution();
             let source_aspect = size[0] as f32 / size[1].max(1) as f32;
             let target_aspect = camera.width() / camera.height().max(1.);
-            let draw_size = if source_aspect > target_aspect {
+            let fitted_size = if source_aspect > target_aspect {
                 Vec2::new(camera.width(), camera.width() / source_aspect)
             } else {
                 Vec2::new(camera.height() * source_aspect, camera.height())
             };
+            let zoom = (q.height() / fitted_size.y.max(1.)).max(1.);
+            let draw_size = fitted_size * zoom;
             let draw_rect = Rect::from_center_size(camera.center(), draw_size);
             let uv = if app.mirror_camera {
                 egui::Rect {
@@ -1544,6 +1653,7 @@ fn render(app: &mut ScanBarcode, ui: &mut egui::Ui) {
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.))
             };
             ui.painter()
+                .with_clip_rect(camera)
                 .image(texture.id(), draw_rect, uv, Color32::WHITE);
         }
     }
@@ -1731,20 +1841,21 @@ fn render(app: &mut ScanBarcode, ui: &mut egui::Ui) {
                         ) {
                             app.show_preview = !app.show_preview;
                         }
-                        if menu_item(
-                            ui,
-                            if app.torch_on {
-                                "lightbulb"
-                            } else {
-                                "lightbulb-off"
-                            },
-                            "Toggle light",
-                            &format!("{mod_key}L"),
-                            true,
-                            false,
-                        ) {
-                            app.torch_on = !app.torch_on;
-                            app.menu_open = false;
+                        if app.torch_available()
+                            && menu_item(
+                                ui,
+                                if app.torch_on {
+                                    "lightbulb"
+                                } else {
+                                    "lightbulb-off"
+                                },
+                                "Toggle light",
+                                &format!("{mod_key}L"),
+                                true,
+                                false,
+                            )
+                        {
+                            app.set_torch(!app.torch_on);
                         }
                         if menu_item(
                             ui,
@@ -1785,9 +1896,10 @@ fn render(app: &mut ScanBarcode, ui: &mut egui::Ui) {
         ],
         Stroke::new(1., Color32::from_rgb(42, 43, 50)),
     );
+    let toolbar_width = if app.torch_available() { 244. } else { 196. };
     let mut controls = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
-        Pos2::new(camera.right() - 252., camera.top() + 18.),
-        Vec2::new(244., 44.),
+        Pos2::new(camera.right() - toolbar_width - 8., camera.top() + 18.),
+        Vec2::new(toolbar_width, 44.),
     )));
     controls.horizontal(|ui| {
         if ScanBarcode::icon_button(
@@ -1828,30 +1940,24 @@ fn render(app: &mut ScanBarcode, ui: &mut egui::Ui) {
             let next = (app.camera_index + 1) % app.camera_count;
             app.select_camera(next);
         }
-        if ScanBarcode::icon_button(
-            ui,
-            if app.torch_on {
-                "lightbulb"
-            } else {
-                "lightbulb-off"
-            },
-            true,
-            if cfg!(target_os = "macos") {
-                "Light on/off · ⌘L"
-            } else {
-                "Light on/off · Ctrl+L"
-            },
-        ) {
-            app.torch_on = !app.torch_on;
+        if app.torch_available() {
+            if ScanBarcode::icon_button(
+                ui,
+                if app.torch_on {
+                    "lightbulb"
+                } else {
+                    "lightbulb-off"
+                },
+                true,
+                "Light on/off · ⌘L / Ctrl+L",
+            ) {
+                app.set_torch(!app.torch_on);
+            }
         }
         if ScanBarcode::icon_button(ui, "file-scan", true, "Load from image · ⌘O / Ctrl+O") {
             load_image(app);
         }
     });
-    let q = Rect::from_center_size(
-        camera.center(),
-        Vec2::splat(camera.height().min(camera.width() * 0.62).min(430.)),
-    );
     let s = Stroke::new(4., Color32::from_rgb(204, 206, 214));
     for (a, b) in [
         ((q.left(), q.top() + 30.), (q.left(), q.top())),
@@ -1866,15 +1972,28 @@ fn render(app: &mut ScanBarcode, ui: &mut egui::Ui) {
         ui.painter()
             .line_segment([Pos2::new(a.0, a.1), Pos2::new(b.0, b.1)], s);
     }
-    if !app.camera_on {
+    if !app.camera_on || app.camera_count == 0 {
         ui.painter().text(
             q.center(),
             egui::Align2::CENTER_CENTER,
-            "CAMERA OFF",
+            if app.camera_on {
+                "NO CAMERA DETECTED"
+            } else {
+                "CAMERA OFF"
+            },
             FontId::proportional(14.),
             Color32::from_rgb(135, 137, 145),
         );
     } else {
+        if app.camera_texture.is_none() {
+            ui.painter().text(
+                q.center(),
+                egui::Align2::CENTER_CENTER,
+                "CONNECTING TO CAMERA…",
+                FontId::proportional(14.),
+                Color32::from_rgb(135, 137, 145),
+            );
+        }
         ui.painter().text(
             Pos2::new(q.center().x, q.bottom() + 28.),
             egui::Align2::CENTER_CENTER,
@@ -2282,7 +2401,12 @@ fn render(app: &mut ScanBarcode, ui: &mut egui::Ui) {
         egui::Area::new(egui::Id::unique("toast"))
             .fixed_pos(Pos2::new(24., full.bottom() - 42.))
             .show(&ctx, |ui| {
-                ui.label(egui::RichText::new(message).color(Color32::from_rgb(159, 238, 198)));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(message).color(Color32::from_rgb(159, 238, 198)),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
             });
     }
 }
@@ -2412,7 +2536,11 @@ fn scan_rows(app: &mut ScanBarcode, ui: &mut egui::Ui, height: f32) {
                             ui.set_width(ui.available_width());
                             if app.scanned_items.is_empty() {
                                 ui.add_space(12.);
-                                ui.label("Scanned results will appear here and will be cleared when you close the app.");
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin::symmetric(12, 0))
+                                    .show(ui, |ui| {
+                                        ui.label("Scanned results will appear here and will be cleared when you close the app.");
+                                    });
                             }
                             for (index, item) in app.scanned_items.iter().enumerate() {
                                 let (row, row_response) = ui.allocate_exact_size(
@@ -3297,92 +3425,224 @@ fn format_download_progress(downloaded: u64, total: Option<u64>) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn camera_formats(index: &CameraIndex) -> Vec<CameraFormat> {
+    let Ok(device) = nokhwa_bindings_macos::AVCaptureDevice::new(index) else {
+        return Vec::new();
+    };
+    let Ok(supported) = device.supported_formats() else {
+        return Vec::new();
+    };
+    let mut fastest: HashMap<(Resolution, FrameFormat), CameraFormat> = HashMap::new();
+    for format in supported {
+        let key = (format.resolution(), format.format());
+        if fastest
+            .get(&key)
+            .is_none_or(|previous| format.frame_rate() > previous.frame_rate())
+        {
+            fastest.insert(key, format);
+        }
+    }
+    let mut formats: Vec<_> = fastest.into_values().collect();
+    formats.sort_by_key(|format| {
+        (
+            format.resolution().width() * format.resolution().height(),
+            std::cmp::Reverse(format.frame_rate()),
+        )
+    });
+    formats
+}
+
+fn open_camera(index: &CameraIndex) -> Option<Camera> {
+    #[cfg(target_os = "macos")]
+    for format in camera_formats(index) {
+        let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Exact(format));
+        if let Ok(mut camera) = Camera::new(index.clone(), requested) {
+            if camera.open_stream().is_ok() {
+                return Some(camera);
+            }
+        }
+    }
+    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::None);
+    let mut camera = Camera::new(index.clone(), requested).ok()?;
+    camera.open_stream().ok()?;
+    Some(camera)
+}
+
+fn trim_black_bands(pixels: Vec<u8>, width: usize, height: usize) -> (Vec<u8>, usize) {
+    let stride = width.saturating_mul(3);
+    if height < 20 || stride == 0 || pixels.len() != stride.saturating_mul(height) {
+        return (pixels, height);
+    }
+    let dark_row = |y: usize| {
+        let row = &pixels[y * stride..(y + 1) * stride];
+        let step = (width / 64).max(1);
+        let mut samples = 0;
+        let mut dark = 0;
+        for x in (0..width).step_by(step) {
+            samples += 1;
+            if row[x * 3..x * 3 + 3].iter().all(|value| *value < 16) {
+                dark += 1;
+            }
+        }
+        dark * 100 >= samples * 98
+    };
+    let top = (0..height).take_while(|y| dark_row(*y)).count();
+    let bottom = (0..height).rev().take_while(|y| dark_row(*y)).count();
+    if top < height / 10 || bottom < height / 10 || top + bottom >= height * 3 / 4 {
+        return (pixels, height);
+    }
+    let content_height = height - top - bottom;
+    (
+        pixels[top * stride..(top + content_height) * stride].to_vec(),
+        content_height,
+    )
+}
+
 fn camera_loop(
-    initial_index: usize,
-    commands: Receiver<CameraCommand>,
+    initial_index: CameraIndex,
+    commands: Receiver<()>,
     frames: SyncSender<CameraFrame>,
 ) {
-    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::HighestResolution(
-        Resolution::new(640, 480),
-    ));
-    let mut current_index = initial_index;
-    let mut running = true;
     let mut camera: Option<Camera> = None;
     let mut frame_number = 0u32;
 
     loop {
-        while let Ok(command) = commands.try_recv() {
-            match command {
-                CameraCommand::SetCamera(index) => {
-                    if let Some(mut active) = camera.take() {
-                        let _ = active.stop_stream();
-                    }
-                    current_index = index;
-                    running = true;
-                }
-                CameraCommand::SetRunning(value) => {
-                    running = value;
-                    if !running {
-                        if let Some(mut active) = camera.take() {
-                            let _ = active.stop_stream();
-                        }
-                    }
-                }
-            }
-        }
-        if !running {
-            thread::sleep(Duration::from_millis(50));
-            continue;
+        if matches!(commands.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+            return;
         }
         if camera.is_none() {
-            match Camera::new(CameraIndex::Index(current_index as u32), requested.clone()) {
-                Ok(mut active) => {
-                    if active.open_stream().is_ok() {
-                        camera = Some(active);
-                    } else {
-                        thread::sleep(Duration::from_millis(250));
-                        continue;
-                    }
-                }
-                Err(_) => {
-                    thread::sleep(Duration::from_millis(500));
-                    continue;
-                }
+            camera = open_camera(&initial_index);
+            if camera.is_none() {
+                thread::sleep(Duration::from_millis(500));
+                continue;
             }
         }
-        if let Some(active) = &mut camera {
-            if let Ok(frame) = active.frame() {
-                if let Ok(image) = frame.decode_image::<RgbFormat>() {
-                    let width = image.width() as usize;
-                    let height = image.height() as usize;
-                    let pixels = image.into_raw();
-                    frame_number = frame_number.wrapping_add(1);
-                    let codes = if frame_number % 5 == 0 {
-                        decode_luma(rgb_to_luma(&pixels), width as u32, height as u32)
-                    } else {
-                        Vec::new()
-                    };
-                    match frames.try_send(CameraFrame {
-                        width,
-                        height,
-                        pixels,
-                        codes,
-                    }) {
-                        Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                        Err(mpsc::TrySendError::Disconnected(_)) => return,
-                    }
+        let frame = camera.as_mut().expect("camera opened").frame();
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(_) => {
+                if let Some(mut active) = camera.take() {
+                    let _ = active.stop_stream();
                 }
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
+        if let Ok(image) = frame.decode_image::<RgbFormat>() {
+            let width = image.width() as usize;
+            let height = image.height() as usize;
+            let (pixels, height) = trim_black_bands(image.into_raw(), width, height);
+            frame_number = frame_number.wrapping_add(1);
+            let codes = if frame_number % 5 == 0 {
+                decode_luma(rgb_to_luma(&pixels), width as u32, height as u32)
+            } else {
+                Vec::new()
+            };
+            match frames.try_send(CameraFrame {
+                width,
+                height,
+                pixels,
+                codes,
+            }) {
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => return,
             }
         }
         thread::sleep(Duration::from_millis(30));
     }
 }
 
-fn detect_camera_names() -> Vec<String> {
+#[cfg(target_os = "macos")]
+fn with_av_camera<T>(
+    index: &CameraIndex,
+    action: impl FnOnce(*mut objc::runtime::Object) -> T,
+) -> Option<T> {
+    use objc::{
+        msg_send,
+        rc::autoreleasepool,
+        runtime::{Class, Object},
+        sel, sel_impl,
+    };
+    use std::{ffi::CString, ptr};
+
+    let CameraIndex::String(id) = index else {
+        return None;
+    };
+    let id = CString::new(id.as_str()).ok()?;
+    autoreleasepool(|| unsafe {
+        let name: *mut Object =
+            msg_send![Class::get("NSString")?, stringWithUTF8String: id.as_ptr()];
+        if name == ptr::null_mut() {
+            return None;
+        }
+        let device: *mut Object =
+            msg_send![Class::get("AVCaptureDevice")?, deviceWithUniqueID: name];
+        (!device.is_null()).then(|| action(device))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn camera_has_torch(index: &CameraIndex) -> bool {
+    use objc::{
+        msg_send,
+        runtime::{BOOL, YES},
+        sel, sel_impl,
+    };
+    with_av_camera(index, |device| unsafe {
+        let present: BOOL = msg_send![device, hasTorch];
+        present == YES
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn camera_has_torch(_: &CameraIndex) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn set_camera_torch(index: &CameraIndex, on: bool) -> bool {
+    use objc::{
+        msg_send,
+        runtime::{Object, BOOL, YES},
+        sel, sel_impl,
+    };
+    with_av_camera(index, |device| unsafe {
+        if on {
+            let available: BOOL = msg_send![device, isTorchAvailable];
+            if available != YES {
+                return false;
+            }
+        }
+        let mut error: *mut Object = std::ptr::null_mut();
+        let locked: BOOL = msg_send![device, lockForConfiguration: &mut error];
+        if locked != YES {
+            return false;
+        }
+        let mode: isize = if on { 1 } else { 0 };
+        let _: () = msg_send![device, setTorchMode: mode];
+        let actual: isize = msg_send![device, torchMode];
+        let _: () = msg_send![device, unlockForConfiguration];
+        actual == mode
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_camera_torch(_: &CameraIndex, _: bool) -> bool {
+    false
+}
+
+fn detect_cameras() -> Vec<CameraDevice> {
     if let Ok(value) = env::var("SCANBARCODE_CAMERA_COUNT") {
         if let Ok(count) = value.parse::<usize>() {
-            return (0..count.max(1))
-                .map(|index| format!("Camera {}", index + 1))
+            return (0..count)
+                .map(|index| CameraDevice {
+                    name: format!("Camera {}", index + 1),
+                    index: CameraIndex::Index(index as u32),
+                    has_torch: false,
+                })
                 .collect();
         }
     }
@@ -3392,53 +3652,36 @@ fn detect_camera_names() -> Vec<String> {
     }
     if let Some(backend) = nokhwa::native_api_backend() {
         if let Ok(cameras) = nokhwa::query(backend) {
-            let names: Vec<String> = cameras
+            return cameras
                 .into_iter()
-                .map(|camera| camera.human_name())
-                .collect();
-            if !names.is_empty() {
-                return names;
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let output = Command::new("system_profiler")
-            .args(["SPCameraDataType"])
-            .output()
-            .ok();
-        if let Some(output) = output {
-            let names: Vec<String> = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter_map(|line| {
-                    let name = line.trim();
-                    (line.starts_with("      ") && name.ends_with(':'))
-                        .then(|| name.trim_end_matches(':').to_string())
+                .map(|camera| {
+                    #[cfg(target_os = "macos")]
+                    let index = CameraIndex::String(camera.misc());
+                    #[cfg(not(target_os = "macos"))]
+                    let index = camera.index().clone();
+                    CameraDevice {
+                        name: camera.human_name(),
+                        has_torch: camera_has_torch(&index),
+                        index,
+                    }
                 })
                 .collect();
-            if !names.is_empty() {
-                return names;
+        }
+    }
+    Vec::new()
+}
+fn camera_discovery_loop(updates: Sender<Vec<CameraDevice>>) {
+    let mut previous = None;
+    loop {
+        let devices = detect_cameras();
+        if previous.as_ref() != Some(&devices) {
+            if updates.send(devices.clone()).is_err() {
+                return;
             }
+            previous = Some(devices);
         }
+        thread::sleep(Duration::from_secs(2));
     }
-    #[cfg(target_os = "linux")]
-    {
-        let mut names: Vec<String> = fs::read_dir("/dev")
-            .ok()
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().to_string();
-                name.starts_with("video").then(|| format!("/dev/{name}"))
-            })
-            .collect();
-        names.sort();
-        if !names.is_empty() {
-            return names;
-        }
-    }
-    vec!["Camera 1".into()]
 }
 #[cfg(target_os = "macos")]
 fn install_native_menu() {
@@ -3454,7 +3697,6 @@ fn install_native_menu() {
     let cmd_m = Some(Accelerator::new(cmd, Code::KeyM));
     let cmd_r = Some(Accelerator::new(cmd, Code::KeyR));
     let space = Some(Accelerator::new(Modifiers::empty(), Code::Space));
-    let cmd_l = Some(Accelerator::new(cmd, Code::KeyL));
     let cmd_tab = Some(Accelerator::new(cmd, Code::Tab));
     let cmd_enter = Some(Accelerator::new(cmd, Code::Enter));
     let cmd_q = Some(Accelerator::new(cmd, Code::KeyQ));
@@ -3516,7 +3758,6 @@ fn install_native_menu() {
         &[
             &MenuItem::with_id("scanbarcode.camera", "Camera on / off", true, space),
             &MenuItem::with_id("scanbarcode.preview", "Show camera preview", true, cmd_p),
-            &MenuItem::with_id("scanbarcode.light", "Toggle light", true, cmd_l),
             &MenuItem::with_id("scanbarcode.mute", "Mute scan sounds", true, cmd_m),
             &MenuItem::with_id("scanbarcode.mirror", "Mirror camera preview", true, cmd_r),
             &MenuItem::with_id("scanbarcode.switch_camera", "Switch camera", true, cmd_tab),
@@ -3589,7 +3830,7 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::{
         classify_scan, crc32, decode_luma, move_shortcut_direction, rgb_to_luma, scan_gif_frames,
-        scan_image_frame, scan_rows, BarcodeTxDecoder, ScanBarcode,
+        scan_image_frame, scan_rows, trim_black_bands, BarcodeTxDecoder, ScanBarcode,
     };
     use image::{
         codecs::gif::{GifDecoder, GifEncoder},
@@ -3750,12 +3991,19 @@ mod tests {
     }
 
     fn test_app() -> ScanBarcode {
+        let (_, camera_updates) = std::sync::mpsc::channel();
         ScanBarcode {
             camera_on: true,
             torch_on: false,
             camera_index: 0,
             camera_count: 1,
             camera_names: vec!["Camera 1".into()],
+            camera_devices: vec![super::CameraDevice {
+                name: "Camera 1".into(),
+                index: nokhwa::utils::CameraIndex::Index(0),
+                has_torch: false,
+            }],
+            camera_updates,
             scanned_text: String::new(),
             scanned_items: Vec::new(),
             selected_scan: None,
@@ -3768,6 +4016,7 @@ mod tests {
             show_preview: true,
             mute_sound: false,
             toast: None,
+            toast_at: None,
             camera_command: None,
             camera_frames: None,
             camera_texture: None,
@@ -3792,6 +4041,57 @@ mod tests {
             update_digest: None,
             barcode_tx: BarcodeTxDecoder::default(),
         }
+    }
+
+    #[test]
+    fn camera_refresh_preserves_selection_and_handles_unplug() {
+        let mut app = test_app();
+        app.camera_on = false;
+        let (updates, receiver) = std::sync::mpsc::channel();
+        app.camera_updates = receiver;
+        let built_in = app.camera_devices[0].clone();
+        let external = super::CameraDevice {
+            name: "External camera".into(),
+            index: nokhwa::utils::CameraIndex::String("external-id".into()),
+            has_torch: false,
+        };
+
+        updates
+            .send(vec![built_in.clone(), external.clone()])
+            .unwrap();
+        app.poll_camera_devices();
+        assert_eq!(app.camera_count, 2);
+        app.select_camera(1);
+        updates
+            .send(vec![external.clone(), built_in.clone()])
+            .unwrap();
+        app.poll_camera_devices();
+        assert_eq!(app.camera_index, 0);
+        assert_eq!(app.selected_camera_name(), "External camera");
+
+        updates.send(vec![built_in]).unwrap();
+        app.poll_camera_devices();
+        assert_eq!(app.camera_count, 1);
+        assert_eq!(app.selected_camera_name(), "Camera 1");
+    }
+
+    #[test]
+    fn trims_embedded_black_bands_without_cropping_a_dark_scene() {
+        let width = 100;
+        let height = 100;
+        let mut pixels = vec![0; width * height * 3];
+        for y in 25..75 {
+            pixels[y * width * 3..(y + 1) * width * 3].fill(80);
+        }
+        let (cropped, cropped_height) = trim_black_bands(pixels, width, height);
+        assert_eq!(cropped_height, 50);
+        assert_eq!(cropped.len(), width * cropped_height * 3);
+
+        let mut dark_scene = vec![0; width * height * 3];
+        dark_scene[50 * width * 3..51 * width * 3].fill(80);
+        let (unchanged, unchanged_height) = trim_black_bands(dark_scene, width, height);
+        assert_eq!(unchanged_height, height);
+        assert_eq!(unchanged.len(), width * height * 3);
     }
 
     #[test]

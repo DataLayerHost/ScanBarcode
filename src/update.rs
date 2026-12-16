@@ -259,8 +259,16 @@ fn verify_sha256(path: &Path, expected: [u8; 32]) -> Result<bool, String> {
     let mut file =
         fs::File::open(path).map_err(|error| format!("Could not read update download: {error}"))?;
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)
-        .map_err(|error| format!("Could not verify update download: {error}"))?;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| format!("Could not verify update download: {error}"))?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
     Ok(hasher.finalize().as_slice() == expected)
 }
 
