@@ -43,7 +43,7 @@ The bundle ID is `host.datalayer.scanbarcode`; the team is `XNG2XKLCQG`. `packag
 ### Build, run, archive, and upload
 
 1. Choose **Product → Build**. Xcode invokes Cargo, then signs `ScanBarcode.app`. Choose **Product → Run** to launch the native Rust app; test live camera scanning and **Load image…**. The run build may be development-signed.
-2. Increase **Current Project Version** in the target's Build Settings for each new App Store upload. Keep **Marketing Version**, `Cargo.toml`, and the release version in `packaging/macos/Info.plist` aligned. Builds `1` and `2` of version `0.1.3` were rejected, and build `3` was uploaded. The checked-in target is version `0.1.4` build `4`; increase the build number if it has already been used.
+2. Increase **Current Project Version** in the target's Build Settings for each new App Store upload. Keep **Marketing Version**, `Cargo.toml`, and the release version in `packaging/macos/Info.plist` aligned. Builds `1` and `2` of version `0.1.3` were rejected, and build `3` was uploaded. The checked-in target is version `0.1.4` build `6`; increase the build number if it has already been used.
 3. Select **Any Mac** as the destination and choose **Product → Archive**. The Xcode build enables full DWARF information for the Rust release executable, generates a universal `ScanBarcode.app.dSYM` from the final executable before signing, and checks both architecture UUIDs. Open **Window → Organizer → Archives** and select the ScanBarcode archive. Confirm its `dSYMs` directory contains `ScanBarcode.app.dSYM` before uploading.
 4. Click **Distribute App → App Store Connect → Upload**. Leave automatic signing enabled so Xcode uses the Mac App Distribution identity and a matching Mac App Store profile, then review Xcode's validation and upload screens. This is the first-release upload path; GitHub Actions are not required.
 5. Wait for App Store Connect to process the build, then select the uploaded build for version **0.1.4** and complete the listing, compliance, and App Review fields. If an earlier build was already uploaded without symbols, increase **Current Project Version**, create a fresh archive, and upload that build; its executable UUIDs will differ from the older archive.
@@ -73,11 +73,11 @@ The Xcode build phase checks the final executable before signing; the Mac App St
 
 ```sh
 APP="/path/to/ScanBarcode.xcarchive/Products/Applications/ScanBarcode.app"
-bash packaging/macos/verify-store-app.sh "$APP" 4
+bash packaging/macos/verify-store-app.sh "$APP" 6
 # Repeat with the exported ScanBarcode.app before upload, if Organizer exposes it.
 ```
 
-Compare the SHA-256 and UUID output with the exported app. Upload build `4` through Organizer and select build `4` for App Store Connect version `0.1.4` when submitting this update for review, or increase the build number if it has already been used.
+Compare the SHA-256 and UUID output with the exported app. Upload build `6` through Organizer and select build `6` for App Store Connect version `0.1.4` when submitting this update for review, or increase the build number if it has already been used.
 
 ## Optional GitHub Actions Mac App Store publication
 
